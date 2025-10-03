@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>我的联机斗地主</title>
+    <style>
+        body { font-family: sans-serif; display: flex; flex-direction: column; align-items: center; background-color: #f0f0f0; }
+        h1 { color: #333; }
+        #table { width: 800px; height: 500px; background-color: #2E7D32; border-radius: 20px; position: relative; padding: 20px; box-shadow: 0 0 20px rgba(0,0,0,0.5); }
+        .player-area { width: 200px; height: 150px; background-color: rgba(0,0,0,0.2); border-radius: 10px; padding: 10px; color: white; position: absolute; }
+        #player-top { top: 20px; left: 50%; transform: translateX(-50%); }
+        #player-left { top: 50%; left: 20px; transform: translateY(-50%); }
+        #player-right { top: 50%; right: 20px; transform: translateY(-50%); }
+        #player-self { bottom: 20px; left: 50%; transform: translateX(-50%); background-color: rgba(255,215,0,0.3); } /* 自己的区域高亮 */
+        .hand { display: flex; gap: 5px; flex-wrap: wrap; }
+        .card { width: 30px; height: 45px; background-color: white; border-radius: 5px; display: flex; justify-content: center; align-items: center; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 5px rgba(0,0,0,0.3); }
+        .card.selected { border: 2px solid red; }
+        #status { margin-top: 20px; font-size: 18px; font-weight: bold; color: #333; }
+        .controls { margin-top: 10px; }
+        button { margin: 0 5px; padding: 8px 12px; cursor: pointer; background-color: #4CAF50; color: white; border: none; border-radius: 5px; }
+        button:disabled { background-color: #cccccc; cursor: not-allowed; }
+        /* 新增：牌型提示样式 */
+        .card-type-hint {
+            margin-top: 10px;
+            padding: 5px;
+            border-radius: 5px;
+            font-weight: bold;
+            display: inline-block;
+        }
+        .valid { background-color: #4CAF50; color: white; }
+        .invalid { background-color: #f44336; color: white; }
+    </style>
+</head>
+<body>
+    <h1>🔥 我的联机斗地主 🔥</h1>
+    <div id="status">正在初始化...</div>
+    <div id="table">
+        <!-- 底牌显示区域 -->
+        <div id="landlord-cards" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background-color: rgba(0,0,0,0.3); padding: 10px; border-radius: 10px; color: white;">
+            底牌: <span id="landlord-cards-content">???</span>
+        </div>
+        
+        <div id="player-top" class="player-area">
+            <div class="name">等待玩家...</div>
+            <div class="hand"></div>
+        </div>
+        <div id="player-left" class="player-area">
+            <div class="name">等待玩家...</div>
+            <div class="hand"></div>
+        </div>
+        <div id="player-right" class="player-area">
+            <div class="name">等待玩家...</div>
+            <div class="hand"></div>
+        </div>
+        <div id="player-self" class="player-area">
+            <div class="name">你</div>
+            <div class="hand"></div>
+            <!-- 新增：牌型提示区域 -->
+            <div id="cardTypeHint" class="card-type-hint"></div>
+        </div>
+    </div>
+    <div class="controls">
+        <button id="startBtn" disabled>开始游戏</button>
+        <button id="callLandlordBtn" disabled>叫地主</button>
+        <button id="skipCallBtn" disabled>不叫</button>
+        <button id="playBtn" disabled>出牌</button>
+        <button id="skipPlayBtn" disabled>不出</button>
+    </div>
+
+    <script type="module">
+        // --- 1. 使用 ES Modules 方式导入 Firebase 功能 ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+        import { getDatabase, ref, onValue, set, once } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+
+        // --- 2. Firebase 配置和初始化 ---
+        const firebaseConfig = {
+            apiKey: "AIzaSyBpnWwCbURdzw-AKpo0-s9CO23X1YlU3nw",
+            authDomain: "doudizhu-game.firebaseapp.com",
+            databaseURL: "https://doudizhu-game-default-rtdb.asia-southeast1.firebasedatabase.app",
+            projectId: "doudizhu-game",
+            storageBucket: "doudizhu-game.firebasestorage.app",
+            messagingSenderId: "215875786519",
+            appId: "1:215875786519:web:54607df5a404c53d5ac952",
+            measurementId: "G-ZFX102F76J"
+        };
+
+        // 初始化 Firebase
+        const app = initializeApp(firebaseConfig);
+        const db = getDatabase(app);
+        const auth = getAuth(app);
+        const gameRef = ref(db, 'doudizhu/room1');
+
+        // --- 3. 游戏核心变量 ---
+        let localPlayer = null; // 本地玩家信息
+        let selectedCards = []; // 用于存放当前选中的牌
+        let gameState = {
+            players: [],
+            phase: 'waiting',
+            currentTurn: null,
+            landlordCards: [],
+            callRound: [],
+            lastPlayedCards: [], // 记录上一手出的牌
+            lastPlayedBy: null   // 记录上一手出牌的玩家ID
+        };
+
+        // --- 4. 用户登录和游戏初始化 ---
+        signInAnonymously(auth)
+            .catch(error => {
+                console.error("登录失败:", error);
+                document.getElementById('status').textContent = "登录失败，请刷新页面！";
+            });
+
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                localPlayer = { id: user.uid, name: '玩家' + Math.floor(Math.random() * 1000), cards: [] };
+                document.getElementById('status').textContent = `登录成功！欢迎, ${localPlayer.name}`;
+                joinRoom();
+            } else {
+                document.getElementById('status').textContent = "请稍候，正在登录...";
+            }
+        });
+
+        // --- 5. 加入房间 ---
+        function joinRoom() {
+            once(gameRef).then(snapshot => {
+                const currentState = snapshot.val() || { players: [], phase: 'waiting' };
+                const isAlreadyInRoom = currentState.players.some(p => p.id === localPlayer.id);
+                if (!isAlreadyInRoom) {
+                    if (currentState.players.length < 3) {
+                        currentState.players.push({ id: localPlayer.id, name: localPlayer.name, cards: [] });
+                        set(gameRef, currentState);
+                    } else {
+                        document.getElementById('status').textContent = "房间已满！请稍后再试。";
+                    }
+                }
+                startListening();
+            });
+        }
+
+        // --- 6. 实时监听数据变化 ---
+        function startListening() {
+            onValue(gameRef, (snapshot) => {
+                gameState = snapshot.val() || gameState;
+                updateUI();
+            });
+        }
+
+        // --- 7. 更新用户界面 (UI) ---
+        function updateUI() {
+            if (!localPlayer || !gameState.players) return;
+
+            const playerAreas = {
+                'player-top': null,
+                'player-left': null,
+                'player-right': null,
+                'player-self': localPlayer
+            };
+            const otherPlayers = gameState.players.filter(p => p.id !== localPlayer.id);
+            if (otherPlayers.length >= 1) playerAreas['player-top'] = otherPlayers[0];
+            if (otherPlayers.length >= 2) playerAreas['player-left'] = otherPlayers[1];
+
+            for (const [areaId, player] of Object.entries(playerAreas)) {
+                const area = document.getElementById(areaId);
+                const nameDiv = area.querySelector('.name');
+                const handDiv = area.querySelector('.hand');
+                
+                if (player) {
+                    nameDiv.textContent = player.name + (player.isLandlord ? ' 👑 地主' : '');
+                    handDiv.innerHTML = '';
+
+                    if (player.id === localPlayer.id) {
+                        const sortedCards = sortCards([...player.cards]);
+                        sortedCards.forEach(card => {
+                            const cardDiv = document.createElement('div');
+                            cardDiv.className = 'card';
+                            if (selectedCards.includes(card)) {
+                                cardDiv.classList.add('selected');
+                            }
+                            cardDiv.textContent = card;
+                            cardDiv.dataset.card = card;
+                            cardDiv.addEventListener('click', () => selectCard(card));
+                            handDiv.appendChild(cardDiv);
+                        });
+                    } else {
+                        handDiv.textContent = `[ ${player.cards?.length || 0} 张牌 ]`;
+                    }
+                } else {
+                    nameDiv.textContent = "等待玩家...";
+                    handDiv.innerHTML = '';
+                }
+            }
+
+            document.getElementById('status').textContent = `房间状态: ${gameState.phase} | 当前回合: ${gameState.currentTurn ? gameState.players.find(p => p.id === gameState.currentTurn)?.name : '无'}`;
+            
+            const isMyTurn = gameState.currentTurn === localPlayer.id;
+            document.getElementById('startBtn').disabled = gameState.players.length < 3 || gameState.phase !== 'waiting';
+            document.getElementById('callLandlordBtn').disabled = !isMyTurn || gameState.phase !== 'calling';
+            document.getElementById('skipCallBtn').disabled = !isMyTurn || gameState.phase !== 'calling';
+            document.getElementById('playBtn').disabled = !isMyTurn || gameState.phase !== 'playing';
+            document.getElementById('skipPlayBtn').disabled = !isMyTurn || gameState.phase !== 'playing' || gameState.lastPlayedCards.length === 0;
+
+            const landlordCardsContent = document.getElementById('landlord-cards-content');
+            if (gameState.phase === 'calling') {
+                landlordCardsContent.textContent = gameState.landlordCards.join(' ');
+            } else {
+                landlordCardsContent.textContent = '已发';
+            }
+
+            // --- 高亮当前回合的玩家区域 ---
+            document.querySelectorAll('.player-area').forEach(area => {
+                area.style.border = 'none';
+            });
+            if (gameState.currentTurn) {
+                const currentPlayerName = gameState.players.find(p => p.id === gameState.currentTurn)?.name;
+                if (currentPlayerName) {
+                    const currentPlayerElement = document.querySelector(`.player-area .name:contains('${currentPlayerName}')`)?.parentElement;
+                    if (currentPlayerElement) {
+                        currentPlayerElement.style.border = '2px solid yellow';
+                    }
+                }
+            }
+
+            // --- 新增：更新牌型提示 ---
+            const cardTypeHint = document.getElementById('cardTypeHint');
+            if (gameState.phase === 'playing' && isMyTurn && selectedCards.length > 0) {
+                const cardType = validateCardType(selectedCards);
+                if (cardType) {
+                    const typeNames = {
+                        'single': '单张', 'pair': '对子', 'triple': '三张',
+                        'straight': '顺子', 'straight_pair': '连对',
+                        'triple_with_single': '三带一', 'triple_with_pair': '三带二',
+                        'airplane': '飞机', 'four_with_two': '四带二',
+                        'bomb': '炸弹 💥', 'rocket': '火箭 🚀'
+                    };
+                    cardTypeHint.textContent = `当前选择: ${typeNames[cardType] || cardType}`;
+                    cardTypeHint.className = 'card-type-hint valid';
+                } else {
+                    cardTypeHint.textContent = '无效牌型';
+                    cardTypeHint.className = 'card-type-hint invalid';
+                }
+            } else {
+                cardTypeHint.textContent = '';
+                cardTypeHint.className = 'card-type-hint';
+            }
+        }
+
+        // --- 8. 洗牌和发牌逻辑 ---
+        function createAndShuffleDeck() {
+            const suits = ['♠', '♥', '♣', '♦'];
+            const ranks = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+            const deck = [];
+            for (const s of suits) {
+                for (const r of ranks) {
+                    deck.push(s + r);
+                }
+            }
+            deck.push('🃏', '👑');
+            for (let i = deck.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [deck[i], deck[j]] = [deck[j], deck[i]];
+            }
+            return deck;
+        }
+
+        function dealCardsAndStart() {
+            if (gameState.players.length !== 3) {
+                alert("玩家不足三人，无法开始游戏！");
+                return;
+            }
+            const shuffledDeck = createAndShuffleDeck();
+            const newGameState = JSON.parse(JSON.stringify(gameState));
+            newGameState.landlordCards = shuffledDeck.splice(0, 3);
+            for (let i = 0; i < newGameState.players.length; i++) {
+                newGameState.players[i].cards = shuffledDeck.splice(0, 17);
+                newGameState.players[i].isLandlord = false;
+            }
+            newGameState.callRound = [];
+            newGameState.lastPlayedCards = []; // 重置上一手牌
+            newGameState.lastPlayedBy = null;   // 重置上一手出牌者
+            newGameState.phase = 'calling';
+            newGameState.currentTurn = newGameState.players[0].id;
+            set(gameRef, newGameState);
+        }
+
+        // --- 9. 叫地主核心逻辑 ---
+        function sortCards(cards) {
+            const rankOrder = {
+                '👑': 16, '🃏': 15, '2': 14, 'A': 13, 'K': 12, 'Q': 11, 'J': 10,
+                '10': 9, '9': 8, '8': 7, '7': 6, '6': 5, '5': 4, '4': 3, '3': 2
+            };
+            const suitOrder = { '♠': 4, '♥': 3, '♣': 2, '♦': 1 };
+            return cards.sort((a, b) => {
+                const aSuit = a[0];
+                const aRank = a.slice(1);
+                const bSuit = b[0];
+                const bRank = b.slice(1);
+                if (rankOrder[aRank] !== rankOrder[bRank]) {
+                    return rankOrder[bRank] - rankOrder[aRank];
+                } else {
+                    return suitOrder[bSuit] - suitOrder[aSuit];
+                }
+            });
+        }
+
+        function callLandlord() {
+            if (gameState.phase !== 'calling' || gameState.currentTurn !== localPlayer.id) {
+                alert("当前无法叫地主！");
+                return;
+            }
+            const newGameState = JSON.parse(JSON.stringify(gameState));
+            const landlordIndex = newGameState.players.findIndex(p => p.id === localPlayer.id);
+            newGameState.players[landlordIndex].isLandlord = true;
+            newGameState.players[landlordIndex].cards = [...newGameState.players[landlordIndex].cards, ...newGameState.landlordCards];
+            newGameState.landlordCards = [];
+            newGameState.phase = 'playing';
+            newGameState.currentTurn = localPlayer.id;
+            newGameState.callRound = [];
+            set(gameRef, newGameState);
+        }
+
+        function skipCallLandlord() {
+            if (gameState.phase !== 'calling' || gameState.currentTurn !== localPlayer.id) {
+                alert("当前无法跳过叫地主！");
+                return;
+            }
+            const newGameState = JSON.parse(JSON.stringify(gameState));
+            newGameState.callRound = newGameState.callRound || [];
+            newGameState.callRound.push(localPlayer.id);
+            const currentPlayerIndex = newGameState.players.findIndex(p => p.id === localPlayer.id);
+            const nextPlayerIndex = (currentPlayerIndex + 1) % newGameState.players.length;
+            newGameState.currentTurn = newGameState.players[nextPlayerIndex].id;
+            if (newGameState.callRound.length === 3) {
+                newGameState.callRound = [];
+                dealCardsAndStart();
+                return;
+            }
+            set(gameRef, newGameState);
+        }
+
+        // --- 10. 出牌核心逻辑 (已更新) ---
+
+        /**
+         * 辅助函数：判断一个数组中的牌点是否连续
+         * @param {Array} rankArray 排序后的牌点数组 (e.g., ['3', '4', '5'])
+         * @returns {Boolean} 是否连续
+         */
+        function isConsecutiveRanks(rankArray) {
+            const rankOrder = { '3': 2, '4': 3, '5': 4, '6': 5, '7': 6, '8': 7, '9': 8, '10': 9, 'J': 10, 'Q': 11, 'K': 12, 'A': 13, '2': 14 };
+            for (let i = 0; i < rankArray.length - 1; i++) {
+                if (rankOrder[rankArray[i + 1]] - rankOrder[rankArray[i]] !== 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * 验证牌型是否合法 (已更新，支持更多牌型)
+         * @param {Array} cards 选中的牌数组
+         * @returns {String|null} 牌型字符串或null
+         */
+        function validateCardType(cards) {
+            if (cards.length === 0) return null;
+            
+            // 1. 单张
+            if (cards.length === 1) return 'single';
+
+            // 2. 对子
+            if (cards.length === 2) {
+                if (cards[0].slice(1) === cards[1].slice(1)) return 'pair';
+                // 火箭 (大小王)
+                if ((cards[0] === '👑' && cards[1] === '🃏') || (cards[0] === '🃏' && cards[1] === '👑')) return 'rocket';
+                return null;
+            }
+
+            // 3. 三张
+            if (cards.length === 3) {
+                if (cards[0].slice(1) === cards[1].slice(1) && cards[1].slice(1) === cards[2].slice(1)) return 'triple';
+                return null;
+            }
+
+            // 4. 顺子 (5张或更多连续单牌，不含2和王)
+            if (cards.length >= 5) {
+                // 检查是否包含2或王
+                if (cards.some(c => c.slice(1) === '2' || c === '👑' || c === '🃏')) return null;
+                // 检查是否都是单牌
+                const rankCounts = {};
+                cards.forEach(c => rankCounts[c.slice(1)] = (rankCounts[c.slice(1)] || 0) + 1);
+                if (Object.values(rankCounts).some(count => count > 1)) return null;
+                // 检查是否连续
+                const sortedRanks = sortCards([...cards]).map(c => c.slice(1));
+                if (isConsecutiveRanks(sortedRanks)) return 'straight';
+            }
+
+            // 5. 连对 (3对或更多连续对子，不含2和王)
+            if (cards.length >= 6 && cards.length % 2 === 0) {
+                // 检查是否包含2或王
+                if (cards.some(c => c.slice(1) === '2' || c === '👑' || c === '🃏')) return null;
+                // 检查是否都是对子
+                const rankCounts = {};
+                cards.forEach(c => rankCounts[c.slice(1)] = (rankCounts[c.slice(1)] || 0) + 1);
+                if (Object.values(rankCounts).some(count => count !== 2)) return null;
+                // 检查是否连续
+                const sortedPairRanks = sortCards([...new Set(cards)]).map(c => c.slice(1)); // 获取唯一的对子牌点并排序
+                if (sortedPairRanks.length >= 3 && isConsecutiveRanks(sortedPairRanks)) return 'straight_pair';
+            }
+
+            // 6. 三带一 / 三带二
+            if (cards.length === 4 || cards.length === 5) {
+                const rankCounts = {};
+                cards.forEach(c => rankCounts[c.slice(1)] = (rankCounts[c.slice(1)] || 0) + 1);
+                const tripleRank = Object.keys(rankCounts).find(rank => rankCounts[rank] === 3);
+                if (!tripleRank) return null; // 没有三张相同的牌
+
+                const remainingCards = cards.filter(c => c.slice(1) !== tripleRank);
+                if (remainingCards.length === 1) {
+                    return 'triple_with_single'; // 三带一
+                } else if (remainingCards.length === 2) {
+                    if (remainingCards[0].slice(1) === remainingCards[1].slice(1)) {
+                        return 'triple_with_pair'; // 三带二
+                    }
+                }
+                return null;
+            }
+
+            // 7. 炸弹 (四张相同)
+            if (cards.length === 4) {
+                if (cards[0].slice(1) === cards[1].slice(1) && cards[1].slice(1) === cards[2].slice(1) && cards[2].slice(1) === cards[3].slice(1)) {
+                    return 'bomb';
+                }
+            }
+
+            // 8. 飞机 (连续的多个三张)
+            // 简化实现：只判断最基础的飞机（不带翅膀）
+            if (cards.length >= 6 && cards.length % 3 === 0) {
+                const rankCounts = {};
+                cards.forEach(c => rankCounts[c.slice(1)] = (rankCounts[c.slice(1)] || 0) + 1);
+                // 检查是否全是三张
+                if (Object.values(rankCounts).some(count => count !== 3)) return null;
+                // 检查牌点是否连续
+                const sortedTripleRanks = Object.keys(rankCounts).sort((a, b) => {
+                    const rankOrder = { '3': 2, '4': 3, '5': 4, '6': 5, '7': 6, '8': 7, '9': 8, '10': 9, 'J': 10, 'Q': 11, 'K': 12, 'A': 13, '2': 14 };
+                    return rankOrder[a] - rankOrder[b];
+                });
+                if (sortedTripleRanks.length >= 2 && isConsecutiveRanks(sortedTripleRanks)) {
+                    return 'airplane';
+                }
+            }
+
+            // 9. 四带二 (四张带两手牌，每手为一张或一对)
+            if (cards.length === 6) {
+                const rankCounts = {};
+                cards.forEach(c => rankCounts[c.slice(1)] = (rankCounts[c.slice(1)] || 0) + 1);
+                const fourRank = Object.keys(rankCounts).find(rank => rankCounts[rank] === 4);
+                if (!fourRank) return null; // 没有四张相同的牌
+                
+                const remainingCards = cards.filter(c => c.slice(1) !== fourRank);
+                // 剩余两张可以是任意两张单牌或一对
+                // 简化实现：不细分为四带两对或四带两单
+                return 'four_with_two';
+            }
+
+            return null; // 无效牌型
+        }
+
+
+        /**
+         * 比较新出的牌是否能压过上一手牌 (已更新)
+         * @param {Array} newCards 新出的牌
+         * @param {Array} lastCards 上一手的牌
+         * @returns {Boolean} 是否能压过
+         */
+        function canBeat(newCards, lastCards) {
+            // 如果是第一手牌，或者上一手没人出牌，则可以出任意合法牌型
+            if (lastCards.length === 0) return true;
+
+            const newType = validateCardType(newCards);
+            const lastType = validateCardType(lastCards);
+
+            // 牌型不合法，无法出牌
+            if (!newType) return false;
+
+            // 火箭最大，可以压任何牌
+            if (newType === 'rocket') return true;
+
+            // 炸弹可以压除火箭外的任何非炸弹牌型
+            if (newType === 'bomb' && lastType !== 'rocket' && lastType !== 'bomb') return true;
+            
+            // 炸弹 vs 炸弹，比较大小
+            if (newType === 'bomb' && lastType === 'bomb') {
+                return rankOrder[newCards[0].slice(1)] > rankOrder[lastCards[0].slice(1)];
+            }
+
+            // 非炸弹牌型无法压过炸弹或火箭
+            if (lastType === 'bomb' || lastType === 'rocket') return false;
+
+            // 牌型不同，无法比较 (简化规则)
+            if (newType !== lastType) return false;
+
+            // 牌型相同，比较大小
+            // 对于顺子、连对、飞机等，比较最小的牌点
+            const rankOrder = { '3': 2, '4': 3, '5': 4, '6': 5, '7': 6, '8': 7, '9': 8, '10': 9, 'J': 10, 'Q': 11, 'K': 12, 'A': 13, '2': 14, '🃏': 15, '👑': 16 };
+            const newMinRank = sortCards([...newCards])[0].slice(1);
+            const lastMinRank = sortCards([...lastCards])[0].slice(1);
+
+            return rankOrder[newMinRank] > rankOrder[lastMinRank];
+        }
+
+        function playCards() {
+            if (gameState.phase !== 'playing' || gameState.currentTurn !== localPlayer.id) {
+                alert("当前无法出牌！");
+                return;
+            }
+            if (selectedCards.length === 0) {
+                alert("请至少选择一张牌！");
+                return;
+            }
+            const cardType = validateCardType(selectedCards);
+            if (!cardType) {
+                alert("牌型不合法！请重新选择。");
+                return;
+            }
+            if (!canBeat(selectedCards, gameState.lastPlayedCards)) {
+                alert("无法压过上一手牌！");
+                return;
+            }
+
+            const newGameState = JSON.parse(JSON.stringify(gameState));
+            const currentPlayerIndex = newGameState.players.findIndex(p => p.id === localPlayer.id);
+            newGameState.players[currentPlayerIndex].cards = newGameState.players[currentPlayerIndex].cards.filter(
+                card => !selectedCards.includes(card)
+            );
+            newGameState.lastPlayedCards = selectedCards;
+            newGameState.lastPlayedBy = localPlayer.id;
+
+            if (newGameState.players[currentPlayerIndex].cards.length === 0) {
+                newGameState.phase = 'ended';
+                const winnerName = newGameState.players[currentPlayerIndex].name;
+                const isLandlordWin = newGameState.players[currentPlayerIndex].isLandlord;
+                alert(`${winnerName} 出牌完毕！游戏结束！${isLandlordWin ? '地主胜利！' : '农民胜利！'}`);
+            } else {
+                const nextPlayerIndex = (currentPlayerIndex + 1) % newGameState.players.length;
+                newGameState.currentTurn = newGameState.players[nextPlayerIndex].id;
+            }
+            selectedCards = [];
+            set(gameRef, newGameState);
+        }
+
+        function skipPlay() {
+            if (gameState.phase !== 'playing' || gameState.currentTurn !== localPlayer.id) {
+                alert("当前无法不出牌！");
+                return;
+            }
+            if (gameState.lastPlayedCards.length === 0) {
+                alert("第一手必须出牌！");
+                return;
+            }
+            const newGameState = JSON.parse(JSON.stringify(gameState));
+            const currentPlayerIndex = newGameState.players.findIndex(p => p.id === localPlayer.id);
+            const nextPlayerIndex = (currentPlayerIndex + 1) % newGameState.players.length;
+            newGameState.currentTurn = newGameState.players[nextPlayerIndex].id;
+            set(gameRef, newGameState);
+        }
+
+
+        // --- 11. 处理用户输入 ---
+        function selectCard(card) {
+            if (gameState.phase !== 'playing' || gameState.currentTurn !== localPlayer.id) {
+                return;
+            }
+            const cardIndex = selectedCards.indexOf(card);
+            if (cardIndex > -1) {
+                selectedCards.splice(cardIndex, 1);
+            } else {
+                selectedCards.push(card);
+            }
+            updateUI();
+        }
+
+        document.getElementById('startBtn').addEventListener('click', () => {
+            if (gameState.players.length === 3 && gameState.players[0].id === localPlayer.id) {
+                dealCardsAndStart();
+            } else {
+                alert("只有房间第一位加入的玩家可以开始游戏！");
+            }
+        });
+
+        document.getElementById('callLandlordBtn').addEventListener('click', () => {
+            callLandlord();
+        });
+
+        document.getElementById('skipCallBtn').addEventListener('click', () => {
+            skipCallLandlord();
+        });
+
+        document.getElementById('playBtn').addEventListener('click', () => {
+            playCards();
+        });
+
+        document.getElementById('skipPlayBtn').addEventListener('click', () => {
+            skipPlay();
+        });
+    </script>
+</body>
+</html>
